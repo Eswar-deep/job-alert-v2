@@ -1,0 +1,13 @@
+# Python
+__pycache__/
+*.py[cod]
+*.log
+
+# Environment
+.env
+
+# SQLite
+storage/jobs.db
+
+# Playwright
+playwright-report/
