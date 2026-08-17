@@ -56,6 +56,27 @@ def _parse_posted_on(raw: Optional[str], now: datetime) -> Optional[datetime]:
     return None
 
 
+def _page_crosses_cutoff(
+    postings: List[Dict[str, Any]], cutoff: Optional[datetime], now: datetime
+) -> bool:
+    """
+    Workday returns postings newest-first, so once a page contains one older
+    than the cutoff, every later page is older too and nothing beyond it is
+    worth fetching. Without this, a board with 500 open roles costs 25 requests
+    every cycle just to surface the handful posted today.
+
+    Postings whose relative date can't be parsed do NOT trigger the stop — an
+    unreadable timestamp is not evidence that we've passed the boundary.
+    """
+    if cutoff is None:
+        return False
+    for p in postings:
+        posted = _parse_posted_on(p.get("postedOn"), now)
+        if posted is not None and posted < cutoff:
+            return True
+    return False
+
+
 def _req_id(posting: Dict[str, Any]) -> Optional[str]:
     bullets = posting.get("bulletFields")
     if isinstance(bullets, list) and bullets:
@@ -116,11 +137,16 @@ class WorkdayScraper(BaseScraper):
 
         total = first.get("total")
         total = int(total) if isinstance(total, int) else 0
-        all_postings: List[Dict[str, Any]] = list(first.get("jobPostings") or [])
+        first_postings: List[Dict[str, Any]] = list(first.get("jobPostings") or [])
+        all_postings: List[Dict[str, Any]] = list(first_postings)
+
+        # Newest-first ordering means the first page that reaches past the
+        # window ends the walk for this board.
+        exhausted = _page_crosses_cutoff(first_postings, cutoff, now)
 
         offset = PAGE_SIZE
         pages = 1
-        while offset < total and pages < MAX_PAGES_PER_BOARD:
+        while not exhausted and offset < total and pages < MAX_PAGES_PER_BOARD:
             async with sem:
                 page = await self._fetch_page(session, list_url, offset)
             if page is None:
@@ -129,6 +155,8 @@ class WorkdayScraper(BaseScraper):
             if not postings:
                 break
             all_postings.extend(postings)
+            if _page_crosses_cutoff(postings, cutoff, now):
+                break
             offset += PAGE_SIZE
             pages += 1
 
