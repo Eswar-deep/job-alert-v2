@@ -23,6 +23,7 @@ from typing import List, Optional
 
 import aiohttp
 
+from matching.llm import score_jobs
 from matching.rules import filter_jobs
 from pipeline.enrich import enrich_jobs
 from pipeline.types import Job, ScoredJob, as_scored
@@ -36,6 +37,8 @@ from storage.db import store_job_if_new
 POLL_SECONDS = int(os.getenv("POLL_SECONDS", "60"))
 WINDOW_MINUTES = int(os.getenv("WINDOW_MINUTES", "15"))
 METRICS_PATH = Path("metrics") / "latency.jsonl"
+# Set LLM_MATCHING=0 to skip the model and notify on every regex match.
+USE_LLM = os.getenv("LLM_MATCHING", "1") not in ("0", "false", "False")
 
 
 def _record_latency(jobs: List[Job], detected_at: datetime) -> Optional[float]:
@@ -129,9 +132,19 @@ async def run_cycle(session: aiohttp.ClientSession, seed: bool = False) -> int:
     print(f"[runner] {len(fresh)} genuinely new after dedup")
     if fresh:
         fresh = await enrich_jobs(session, fresh)
-        for job in fresh:
-            print(f"   -> {job['company']:<24} {job['title'][:60]}")
-        await _notify([as_scored(j, reason="keyword match") for j in fresh])
+
+        if USE_LLM:
+            # Judges seniority and fit against matching/profile.md using the
+            # descriptions enrich just fetched. Fails open — see matching/llm.py.
+            scored = await score_jobs(fresh)
+        else:
+            scored = [as_scored(j, reason="keyword match") for j in fresh]
+
+        for sc in scored:
+            job = sc["job"]
+            print(f"   -> {sc['score']:.2f}  {job['company']:<22} "
+                  f"{job['title'][:50]}  | {sc['reason'][:38]}")
+        await _notify(scored)
     return len(fresh)
 
 
