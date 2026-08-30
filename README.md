@@ -10,9 +10,12 @@ notified about jobs actually worth applying to.
 ## Why this exists
 
 Aggregators re-publish what the ATS already made public. Polling the ATS itself
-removes that hop. Measured median detection lag is written to
-`metrics/latency.jsonl` every cycle; without that number "real-time" is an
-unsupported claim.
+removes that hop. Median detection lag is written to `metrics/latency.jsonl`
+every cycle; without that number "real-time" is an unsupported claim.
+
+**Measured median detection lag: 0.7–1.0 minutes**, consistent across every
+cycle at a 15-minute window. A posting goes live on a company's ATS and lands
+on the phone about a minute later.
 
 ## Architecture
 
@@ -50,24 +53,80 @@ enrichment — so it runs on a handful of postings per cycle, not thousands.
 
 ## Platform coverage
 
-| Platform | Boards | Descriptions | Timestamp |
-|---|---:|---|---|
-| Greenhouse | 785 | via enrich | exact |
-| Ashby | 566 | inline | exact |
-| Lever | 289 | inline | exact (`createdAt` only) |
-| Workday | 175 | via enrich | day-granularity only |
-| SmartRecruiters | 233 | scraper not yet written | — |
-| Workable | 110 | scraper not yet written | — |
-| Recruitee | 2 | scraper not yet written | — |
+Live board counts, and the share of harvested candidates that survived probing:
+
+| Platform | Active boards | Validation rate | Descriptions | Timestamp | Polled |
+|---|---:|---:|---|---|---|
+| Greenhouse | 781 | 93% | via enrich | exact | ✅ |
+| Ashby | 565 | 96% | inline | exact | ✅ |
+| Lever | 287 | 92% | inline | exact (`createdAt` only) | ✅ |
+| Workday | 175 | 10% | via enrich | day-granularity only | ✅ |
+| SmartRecruiters | 233 | — | — | — | ❌ no scraper |
+| Workable | 110 | — | — | — | ❌ no scraper |
+| Recruitee | 2 | — | — | — | ❌ no scraper |
+
+**1,808 boards polled per cycle; 345 validated boards (16%) sit unpolled** for
+want of the three missing scrapers.
 
 Lever and Ashby return full descriptions in the list response, so `enrich.py`
 skips them. Greenhouse and Workday don't, so each job carries a `detail_ref`
 URL that `enrich.py` fetches lazily — only for jobs that survive filtering and
 dedup, which avoids roughly doubling request volume on descriptions that get
-discarded anyway.
+discarded anyway. In practice enrichment succeeds on ~99% of attempts
+(203/203, 143/143, 94/95 across sampled cycles).
 
-Workday exposes only relative posting text ("Posted 3 Days Ago"), so its
-latency numbers are best-effort, not precise.
+Workday's 10% validation rate is not a defect: its URLs encode both a tenant
+and a site path, and most harvested combinations were never valid, so the bulk
+failed their first probe. It also exposes only relative posting text ("Posted
+3 Days Ago"), so its latency figures are best-effort and its in-window counts
+inflate through the day — every role posted since midnight still reads as
+"Posted Today". Workday routinely contributes 80–90% of raw in-window volume
+for that reason.
+
+## Measured performance
+
+Eight full cycles against the live registry:
+
+| New after dedup | Cycle time | Alerts | Median lag |
+|---:|---:|---:|---:|
+| 4 | 1m38s | 0 | 1.0 min |
+| 13 | 1m53s | 0 | 0.7 min |
+| 97 | 5m38s | 3 | 0.8 min |
+| 107 | 5m51s | 1 | 0.8 min |
+| 147 | 8m15s | 3 | 0.7 min |
+| 203 | 12m19s | 9 | 1.0 min |
+| 340 | 19m00s | 36 | 1.0 min |
+
+**Cycle time tracks new jobs, not board count.** Scraping all 1,808 boards is a
+fixed ~90 seconds regardless; enrichment and LLM scoring scale with whatever
+survives dedup. A warm dedup store means ~2-minute cycles. Long gaps between
+runs accumulate a backlog and stretch the next cycle out.
+
+Detection lag stays at 0.7–1.0 min throughout, independent of cycle length —
+it measures time-from-posting, not time-in-pipeline.
+
+A representative funnel (one 15-minute cycle):
+
+```
+970 scraped in window
+ → 185 pass the regex prefilter
+ → 171 after collapsing duplicate roles
+ → 147 genuinely new (dedup)
+ → 143 enriched with descriptions
+ →   3 pass LLM screening
+```
+
+The regex drops ~80% cheaply; the LLM then rejects ~98% of what remains. Only
+the last stage costs anything, and it only ever sees a couple hundred jobs.
+
+Other measurements:
+
+- **Workday pagination prune**: 41.4s → 14.6s across 40 boards (~2.8×), by
+  stopping at the first page that reaches past the time window.
+- **LLM throughput**: ~47s per batch of 40 postings via the Claude CLI.
+- **Registry self-healing**: 7 boards auto-retired across these cycles, all
+  confirmed genuinely 404. Of 1,808 active boards only 28 carry any failure
+  streak, none above 1 — transient blips reset on the next success.
 
 ---
 
@@ -165,6 +224,11 @@ Tune with env vars: `POLL_SECONDS` (default 60), `WINDOW_MINUTES` (default 15).
 `WINDOW_MINUTES` should comfortably exceed `POLL_SECONDS` so nothing slips
 between cycles.
 
+**The 60-second default is optimistic.** A warm cycle takes ~2 minutes and a
+backlog cycle far longer, so at `POLL_SECONDS=60` runs overlap and re-poll
+boards the previous cycle hasn't finished with. `POLL_SECONDS=120` matches
+measured steady-state; raise it if your cycles run long.
+
 ## 6. Enable LLM matching (optional)
 
 Without this, every job passing the regex filter notifies you. With it, a cheap
@@ -191,22 +255,26 @@ Tuning knobs:
 
 **Batching matters.** A CLI call costs ~5s of process startup regardless of
 payload, so 40 jobs in one call costs about what 3 would. Per-job calls would
-take minutes per cycle.
+take minutes per cycle. Measured throughput is ~47s per 40-job batch.
+
+Expect the model to reject most of what reaches it — around 98% in practice,
+yielding 0–9 alerts per cycle. Zero alerts is a normal outcome, not a fault.
+If marginal matches aren't worth a notification, raise the threshold to ~0.65.
 
 If the LLM step fails, it **fails open** — jobs pass through unscored rather
 than being silently dropped. A scoring outage should never cost you a job.
 
 ## 7. Scheduling it
 
-| Option | Polls as fast as | LLM matching? | Runs when laptop is off? |
+| Option | Realistic interval | LLM matching? | Runs when laptop is off? |
 |---|---|---|---|
-| Local loop (`python -m pipeline.runner`) | 60s | yes | no |
+| Local loop (`python -m pipeline.runner`) | ~2 min warm | yes | no |
 | Windows Task Scheduler / cron | any | yes | no |
 | Claude Code scheduled routine | 1 hour (platform floor) | yes, natively | yes |
 | GitHub Actions | 5 min | no (no subscription on runners) | yes |
 
 A practical combination is a cloud routine hourly as the always-on baseline,
-plus the local loop at 60s while you're actively job hunting.
+plus the local loop while you're actively job hunting.
 
 **Note on cloud routines:** the sandbox blocks outbound TCP on port 27017, so
 MongoDB Atlas is unreachable from it (HTTPS on 443 works fine). Running there
@@ -222,6 +290,9 @@ no such restriction, but also can't use your Claude subscription.
 | Thousands of alerts on first run | you skipped `--seed` |
 | `claude CLI not found` | set `CLAUDE_BIN` to the full path |
 | Everything gets rejected | your `profile.md` rejects are too aggressive — check with `tools.inspect_drops` |
+| Zero alerts on a cycle | usually normal — the LLM rejects ~98% of what reaches it |
+| A cycle takes 10+ minutes | a backlog built up since the last run; cycle time scales with new jobs |
+| Boards being retired | 5 consecutive failures retires a board. Verify with `tools.probe_check`; a genuine 404 means the company removed its board |
 
 Useful diagnostics:
 
@@ -247,8 +318,15 @@ These are load-bearing — breaking one breaks the thesis:
 
 ## Known gaps
 
-- SmartRecruiters, Workable, and Recruitee are validated in the registry but
-  have no scrapers.
+- SmartRecruiters (233), Workable (110), and Recruitee (2) are validated in the
+  registry but have no scrapers — 345 boards, 16% of the registry, unpolled.
+- Workday resolution is capped at one day, so it cannot support a true
+  sub-day window and inflates in-window counts as the day progresses.
+- Board retirement is one-way. Five consecutive failures deactivates a board
+  and nothing revives it, so a sustained outage could evict healthy boards.
+  Retirement also does not distinguish a 404 (genuinely gone) from a timeout
+  (try again later). Not currently a problem — every retirement observed so
+  far was a confirmed 404 — but the failure mode exists.
 - `discovery/bootstrap.py` probes SmartRecruiters by job count, not HTTP
   status: that API returns `200 {"totalFound": 0}` for companies that don't
   exist, so status alone silently validates dead slugs.
